@@ -1,7 +1,7 @@
 import express from "express";
 import {
   ErrorNegocio, listarVentas, anularVenta, cambiarMetodoVenta,
-  obtenerTurnoActivo, abrirTurnoCaja, cerrarTurnoCaja, dashboardCaja, listarTurnosCaja
+  obtenerTurnoActivo, abrirTurnoCaja, cerrarTurnoCaja, dashboardCaja, listarTurnosCaja, listarBorradoresCaja
 } from "../db/repo.js";
 import { soloSupervisor } from "../middleware/auth.js";
 
@@ -21,8 +21,17 @@ router.get("/tickets", manejar(async (req) => ({ tickets: await listarVentas(req
 router.get("/turno", manejar(async () => ({ turno: await obtenerTurnoActivo() })));
 router.get("/dashboard", manejar(async (req) => ({ dashboard: await dashboardCaja(req.query) })));
 router.get("/turnos", manejar(async () => ({ turnos: await listarTurnosCaja() })));
+router.get("/borradores", manejar(async () => ({ borradores: await listarBorradoresCaja() })));
 router.post("/turno/abrir", manejar(async (req) => ({ turno: await abrirTurnoCaja(req.user.userName, req.body?.montoApertura ?? 0) })));
-router.post("/turno/cerrar", manejar(async (req) => ({ turno: await cerrarTurnoCaja(req.user.userName, req.body?.montoCierre ?? 0) })));
+router.post("/turno/cerrar", manejar(async (req) => {
+  const turno = await cerrarTurnoCaja(req.user.userName, req.body?.montoCierre ?? 0);
+  if (req.io) {
+    req.io.emit("cajaTurnoCerrado", { turnoId: turno.id, cerradoEn: turno.cierre_en });
+    req.io.emit("kioscoBorradoresActualizados", []);
+    req.io.emit("ticketsActualizados");
+  }
+  return { turno, mensaje: "Caja cerrada y puestos reiniciados; el historial se conservó" };
+}));
 router.post("/tickets/:id/anular", manejar(async (req) => {
   await anularVenta(req.params.id, req.user.userName);
   if (req.io) req.io.emit("ticketsActualizados");

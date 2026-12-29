@@ -100,10 +100,24 @@ CREATE TABLE IF NOT EXISTS turnos_caja (
   cerrado_por text,
   cierre_en timestamptz,
   monto_cierre numeric(14,2),
+  resumen_tickets jsonb NOT NULL DEFAULT '{}'::jsonb,
   estado text NOT NULL DEFAULT 'abierto' CHECK (estado IN ('abierto','cerrado'))
 );
+ALTER TABLE turnos_caja ADD COLUMN IF NOT EXISTS resumen_tickets jsonb NOT NULL DEFAULT '{}'::jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_un_turno_abierto ON turnos_caja (estado) WHERE estado = 'abierto';
 CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON ventas(fecha DESC);
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS turno_id bigint REFERENCES turnos_caja(id);
+-- Al actualizar una instalación con una caja ya abierta, vincula los tickets
+-- posteriores a esa apertura que todavía no tenían turno asignado.
+UPDATE ventas v SET turno_id = t.id
+FROM turnos_caja t
+WHERE v.turno_id IS NULL AND t.estado = 'abierto' AND v.fecha >= t.apertura_en;
+CREATE INDEX IF NOT EXISTS idx_ventas_turno ON ventas(turno_id, id DESC);
+CREATE TABLE IF NOT EXISTS caja_borradores (
+  usuario text PRIMARY KEY,
+  items jsonb NOT NULL DEFAULT '[]'::jsonb,
+  actualizado_en timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS venta_items (
   id bigserial PRIMARY KEY, venta_id bigint NOT NULL REFERENCES ventas(id) ON DELETE CASCADE,
   codigo text NOT NULL, nombre text NOT NULL, cantidad numeric(14,3) NOT NULL,

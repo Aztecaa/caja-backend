@@ -27,7 +27,10 @@ if (!process.env.DATABASE_URL) {
 const app = express();
 const isLocal = !process.env.NODE_ENV || process.env.NODE_ENV === "development";
 
+const configuredOrigins = (process.env.FRONTEND_URL || "")
+  .split(",").map((origin) => origin.trim()).filter(Boolean);
 const allowedOrigins = [
+  ...configuredOrigins,
   "http://localhost:5173",
   "http://localhost:3000",
   "http://127.0.0.1:5173",

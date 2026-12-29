@@ -17,6 +17,9 @@ import {
   crearBackup,
   backupDiario,
   exportarStockJSON,
+  guardarBorradorCaja,
+  listarBorradoresCaja,
+  obtenerTurnoActivo,
 } from "./db/repo.js";
 import { verificarToken } from "./middleware/auth.js";
 
@@ -67,14 +70,24 @@ export default async function initSocketServer(server, allowedOrigins) {
   const emitirLotes = async () => io.emit("lotesActualizados", await listarLotes());
   const emitirBultos = async () => io.emit("bultosActualizados", await listarBultos());
 
-  let ultimoBorradorKiosco = null;
-
   io.on("connection", async (socket) => {
     const usuario = socket.data.user.userName;
     const rol = socket.data.user.rol;
     if (rol === "supervisor") {
       socket.join("supervisores");
-      if (ultimoBorradorKiosco) socket.emit("kioscoBorradorActualizado", ultimoBorradorKiosco);
+      try {
+        socket.emit("kioscoBorradoresActualizados", await listarBorradoresCaja());
+      } catch (err) {
+        console.error("❌ No se pudieron recuperar los borradores:", err.message);
+      }
+    } else if (rol === "employee") {
+      // Si el puesto estuvo desconectado durante el cierre, recibe la orden al reconectar.
+      try {
+        const turnoActivo = await obtenerTurnoActivo();
+        if (!turnoActivo) socket.emit("cajaTurnoCerrado", { recuperado: true });
+      } catch (err) {
+        console.error("❌ No se pudo comprobar el turno al conectar:", err.message);
+      }
     }
     console.log(`🟢 Cliente conectado: ${socket.id} (${usuario})`);
 
@@ -168,22 +181,19 @@ export default async function initSocketServer(server, allowedOrigins) {
       }
     });
 
-    // El kiosco comparte su carrito en curso; solo lo reciben los supervisores.
-    socket.on("actualizarBorradorCaja", (data) => {
-      if (rol !== "employee") return;
-      const items = Array.isArray(data?.items) ? data.items.slice(0, 100).map((i) => ({
-        codigo: String(i.codigo || "").slice(0, 80),
-        nombre: String(i.nombre || "").slice(0, 160),
-        cantidad: Math.max(0, Number(i.cantidad) || 0),
-        precio: Math.max(0, Number(i.precio) || 0),
-      })) : [];
-      ultimoBorradorKiosco = {
-        usuario,
-        items,
-        total: items.reduce((sum, i) => sum + i.cantidad * i.precio, 0),
-        actualizadoEn: new Date().toISOString(),
-      };
-      io.to("supervisores").emit("kioscoBorradorActualizado", ultimoBorradorKiosco);
+    // El kiosco comparte su carrito en curso. PostgreSQL permite recuperarlo tras reinicios.
+    socket.on("actualizarBorradorCaja", async (data, ack) => {
+      const responder = typeof ack === "function" ? ack : () => {};
+      if (rol !== "employee") return responder({ ok: false, msg: "Sin permisos" });
+      try {
+        const borrador = await guardarBorradorCaja(usuario, data?.items || []);
+        if (!borrador) return responder({ ok: false, msg: "La caja está cerrada" });
+        io.to("supervisores").emit("kioscoBorradorActualizado", borrador);
+        responder({ ok: true, actualizadoEn: borrador.actualizadoEn });
+      } catch (err) {
+        console.error("❌ No se pudo guardar el borrador de caja:", err.message);
+        responder({ ok: false, msg: "No se pudo sincronizar el carrito" });
+      }
     });
 
     socket.on(
@@ -256,12 +266,9 @@ export default async function initSocketServer(server, allowedOrigins) {
       })
     );
 
-    socket.on("disconnect", () => {
-      if (rol === "employee" && ultimoBorradorKiosco?.usuario === usuario) {
-        ultimoBorradorKiosco = { usuario, items: [], total: 0, actualizadoEn: new Date().toISOString() };
-        io.to("supervisores").emit("kioscoBorradorActualizado", ultimoBorradorKiosco);
-      }
-      console.log(`🔴 Cliente desconectado: ${socket.id}`);
+    socket.on("disconnect", (reason) => {
+      // No se borra el borrador al desconectar: puede ser una suspensión temporal de Render/red.
+      console.log(`🔴 Cliente desconectado: ${socket.id} (${reason})`);
     });
   });
 

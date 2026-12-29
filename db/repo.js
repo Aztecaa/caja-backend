@@ -45,8 +45,19 @@ const aLote = (r) => ({
 });
 
 export async function listarProductos() {
-  const { rows } = await query("SELECT * FROM productos WHERE activo ORDER BY orden");
-  return rows.map(aProducto);
+  const { rows } = await query(`
+    SELECT p.*,
+      COALESCE(uc.cantidad, 0) AS ultima_carga,
+      uc.fecha AS fecha_ultima_carga
+    FROM productos p
+    LEFT JOIN LATERAL (
+      SELECT cantidad, fecha FROM movimientos_stock
+      WHERE codigo = p.codigo AND cantidad > 0
+      ORDER BY fecha DESC, id DESC LIMIT 1
+    ) uc ON TRUE
+    WHERE p.activo ORDER BY p.orden
+  `);
+  return rows.map((r) => ({ ...aProducto(r), ultimaCarga: Number(r.ultima_carga) || 0, fechaUltimaCarga: r.fecha_ultima_carga || null }));
 }
 export async function listarBultos() {
   const { rows } = await query("SELECT * FROM bultos ORDER BY codigo");
@@ -370,10 +381,15 @@ export async function registrarVenta({ ticketId, metodoPago, items }, usuario) {
   const ticket = ticketId ? String(ticketId).slice(0, 80) : null;
 
   return tx(async (c) => {
+    // Serializa ventas con el cierre: cada ticket queda asociado a una única apertura.
+    await c.query("SELECT pg_advisory_xact_lock(424242)");
+    const turno = await c.query("SELECT id FROM turnos_caja WHERE estado = 'abierto' ORDER BY id DESC LIMIT 1 FOR UPDATE");
+    if (!turno.rowCount) throw new ErrorNegocio("No hay una caja abierta");
+    const turnoId = turno.rows[0].id;
     const nueva = await c.query(
-      `INSERT INTO ventas (ticket_id, usuario, metodo_pago, total)
-       VALUES ($1,$2,$3,$4) ON CONFLICT (ticket_id) DO NOTHING RETURNING id`,
-      [ticket, usuario, metodo, total]
+      `INSERT INTO ventas (ticket_id, usuario, metodo_pago, total, turno_id)
+       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (ticket_id) DO NOTHING RETURNING id`,
+      [ticket, usuario, metodo, total, turnoId]
     );
     if (!nueva.rowCount) {
       const ya = await c.query("SELECT id FROM ventas WHERE ticket_id = $1", [ticket]);
@@ -383,7 +399,7 @@ export async function registrarVenta({ ticketId, metodoPago, items }, usuario) {
 
     for (const l of lineas) {
       const prod = (
-        await c.query("SELECT nombre, precio_costo FROM productos WHERE codigo = $1 AND activo", [
+        await c.query("SELECT codigo, nombre, precio_costo FROM productos WHERE lower(codigo) = lower($1) AND activo LIMIT 1", [
           l.codigo,
         ])
       ).rows[0];
@@ -391,21 +407,21 @@ export async function registrarVenta({ ticketId, metodoPago, items }, usuario) {
       await c.query(
         `INSERT INTO venta_items (venta_id, codigo, nombre, cantidad, precio_unitario, costo_unitario)
          VALUES ($1,$2,$3,$4,$5,$6)`,
-        [ventaId, l.codigo, prod?.nombre ?? (l.nombre || l.codigo), l.cantidad, l.precio, prod?.precio_costo ?? 0]
+        [ventaId, prod?.codigo ?? l.codigo, prod?.nombre ?? (l.nombre || l.codigo), l.cantidad, l.precio, prod?.precio_costo ?? 0]
       );
 
       if (prod) {
         const up = await c.query(
-          "UPDATE productos SET stock = stock - $2, actualizado_en = now() WHERE codigo = $1 RETURNING stock",
-          [l.codigo, l.cantidad]
+          "UPDATE productos SET stock = stock - $2, actualizado_en = now() WHERE codigo = $1 RETURNING codigo, stock",
+          [prod.codigo, l.cantidad]
         );
         await c.query(
           `INSERT INTO movimientos_stock (codigo, tipo, cantidad, stock_resultante, usuario, venta_id)
            VALUES ($1,'venta',$2,$3,$4,$5)`,
-          [l.codigo, -l.cantidad, up.rows[0].stock, usuario, ventaId]
+          [up.rows[0].codigo, -l.cantidad, up.rows[0].stock, usuario, ventaId]
         );
       }
-      await consumirLotesFEFO(c, l.codigo, l.cantidad);
+      await consumirLotesFEFO(c, prod?.codigo ?? l.codigo, l.cantidad);
     }
     return { duplicada: false, ventaId };
   });
@@ -615,28 +631,44 @@ export async function abrirTurnoCaja(usuario, monto = 0) {
 export async function cerrarTurnoCaja(usuario, monto = 0) {
   const valor = Number(monto);
   if (!Number.isFinite(valor) || valor < 0) throw new ErrorNegocio("Monto de cierre inválido");
-  const { rows } = await query(
-    `UPDATE turnos_caja SET estado = 'cerrado', cerrado_por = $1,
-       cierre_en = now(), monto_cierre = $2
-     WHERE id = (SELECT id FROM turnos_caja WHERE estado = 'abierto' ORDER BY id DESC LIMIT 1)
-     RETURNING *`,
-    [usuario, valor]
-  );
-  if (!rows.length) throw new ErrorNegocio("No hay una caja abierta");
-  return rows[0];
+  return tx(async (c) => {
+    await c.query("SELECT pg_advisory_xact_lock(424242)");
+    const activo = await c.query("SELECT id FROM turnos_caja WHERE estado = 'abierto' ORDER BY id DESC LIMIT 1 FOR UPDATE");
+    if (!activo.rowCount) throw new ErrorNegocio("No hay una caja abierta");
+    const turnoId = activo.rows[0].id;
+    const resumen = await c.query(`
+      SELECT jsonb_build_object(
+        'tickets', COUNT(*) FILTER (WHERE NOT anulada),
+        'ticketsAnulados', COUNT(*) FILTER (WHERE anulada),
+        'efectivo', COALESCE(SUM(total) FILTER (WHERE NOT anulada AND metodo_pago = 'efectivo'), 0),
+        'qr', COALESCE(SUM(total) FILTER (WHERE NOT anulada AND metodo_pago = 'qr'), 0),
+        'total', COALESCE(SUM(total) FILTER (WHERE NOT anulada), 0),
+        'detalle', COALESCE(jsonb_agg(jsonb_build_object(
+          'id', v.id, 'ticketId', v.ticket_id, 'fecha', v.fecha, 'usuario', v.usuario,
+          'metodoPago', v.metodo_pago, 'total', v.total, 'anulada', v.anulada,
+          'items', (SELECT COALESCE(jsonb_agg(jsonb_build_object('codigo', i.codigo, 'nombre', i.nombre, 'cantidad', i.cantidad, 'precio', i.precio_unitario) ORDER BY i.id), '[]'::jsonb) FROM venta_items i WHERE i.venta_id = v.id)
+        ) ORDER BY v.id) FILTER (WHERE v.id IS NOT NULL), '[]'::jsonb)
+      ) AS resumen FROM ventas v WHERE v.turno_id = $1`, [turnoId]);
+    const { rows } = await c.query(
+      `UPDATE turnos_caja SET estado = 'cerrado', cerrado_por = $1,
+         cierre_en = now(), monto_cierre = $2, resumen_tickets = $3::jsonb
+       WHERE id = $4 RETURNING *`,
+      [usuario, valor, JSON.stringify(resumen.rows[0].resumen), turnoId]
+    );
+    // El detalle queda archivado en el turno cerrado; el siguiente abre con contador limpio.
+    await c.query("DELETE FROM caja_borradores");
+    return rows[0];
+  });
 }
 
 export async function dashboardCaja({ desde, hasta } = {}) {
-  const params = [];
-  const where = ["NOT anulada"];
-  if (desde) { params.push(desde); where.push(`(fecha AT TIME ZONE 'America/Argentina/Buenos_Aires')::date >= $${params.length}::date`); }
-  if (hasta) { params.push(hasta); where.push(`(fecha AT TIME ZONE 'America/Argentina/Buenos_Aires')::date <= $${params.length}::date`); }
   const { rows } = await query(
     `SELECT COUNT(*)::int AS tickets,
        COALESCE(SUM(total) FILTER (WHERE metodo_pago = 'efectivo'),0) AS efectivo,
        COALESCE(SUM(total) FILTER (WHERE metodo_pago = 'qr'),0) AS qr,
        COALESCE(SUM(total),0) AS total
-     FROM ventas WHERE ${where.join(" AND ")}`, params
+     FROM ventas WHERE NOT anulada AND turno_id =
+       (SELECT id FROM turnos_caja WHERE estado = 'abierto' ORDER BY id DESC LIMIT 1)`
   );
   return rows[0];
 }
@@ -645,9 +677,54 @@ export async function dashboardCaja({ desde, hasta } = {}) {
 export async function listarTurnosCaja(limite = 50) {
   const { rows } = await query(
     `SELECT id, abierto_por, apertura_en, monto_apertura, cerrado_por, cierre_en,
-            monto_cierre, estado
+            monto_cierre, estado, resumen_tickets
      FROM turnos_caja ORDER BY id DESC LIMIT $1`,
     [Math.min(Math.max(parseInt(limite, 10) || 50, 1), 200)]
   );
   return rows;
+}
+
+
+/* ───────────── Borradores en vivo de las cajas ───────────── */
+
+export async function guardarBorradorCaja(usuario, items = []) {
+  const seguros = (Array.isArray(items) ? items : []).slice(0, 100).map((i) => ({
+    codigo: String(i?.codigo ?? "").slice(0, 80),
+    nombre: String(i?.nombre ?? "").slice(0, 160),
+    cantidad: Math.max(0, Number(i?.cantidad) || 0),
+    precio: Math.max(0, Number(i?.precio) || 0),
+  })).filter((i) => i.codigo && i.cantidad > 0);
+  return tx(async (c) => {
+    // Comparte el bloqueo con abrir/cerrar para que un borrador no reaparezca después del cierre.
+    await c.query("SELECT pg_advisory_xact_lock(424242)");
+    const turno = await c.query("SELECT id FROM turnos_caja WHERE estado = 'abierto' LIMIT 1");
+    if (!turno.rowCount) return null;
+    await c.query(
+      `INSERT INTO caja_borradores (usuario, items, actualizado_en)
+       VALUES ($1, $2::jsonb, now())
+       ON CONFLICT (usuario) DO UPDATE SET
+         items = EXCLUDED.items, actualizado_en = now()`,
+      [String(usuario), JSON.stringify(seguros)]
+    );
+    return {
+      usuario: String(usuario), items: seguros,
+      total: redondear(seguros.reduce((sum, i) => sum + i.cantidad * i.precio, 0), 2),
+      actualizadoEn: new Date().toISOString(),
+    };
+  });
+}
+
+export async function listarBorradoresCaja() {
+  const { rows } = await query(
+    `SELECT usuario, items, actualizado_en FROM caja_borradores ORDER BY actualizado_en DESC`
+  );
+  return rows.map((r) => ({
+    usuario: r.usuario, items: r.items || [],
+    total: redondear((r.items || []).reduce((sum, i) => sum + Number(i.cantidad || 0) * Number(i.precio || 0), 0), 2),
+    actualizadoEn: r.actualizado_en,
+  }));
+}
+
+export async function limpiarBorradoresCaja() {
+  await query("DELETE FROM caja_borradores");
 }
